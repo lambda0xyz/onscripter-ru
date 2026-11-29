@@ -254,6 +254,11 @@ if $CROSS_BUILD; then
     if [ "$(getTarget)" == "droid" ] && [ "$(getTargetCPU)" == "arm" ]; then
         configopts_droid+=('--as=clang-as-armv7s')
     fi
+    # ffmpeg's i386 assembly is not position independent and Android (API 23+)
+    # refuses text relocations, so disable it on the legacy 32-bit x86 ABI.
+    if [ "$(getTarget)" == "droid" ] && [ "$(getTargetCPU)" == "x86_32" ]; then
+        configopts_droid+=('--disable-asm')
+    fi
 fi
 
 prebuild() {

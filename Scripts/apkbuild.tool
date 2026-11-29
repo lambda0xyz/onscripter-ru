@@ -5,7 +5,19 @@
 # ONScripter-RU
 #
 # Droid apk generation script.
-# Run with "build/dir" [--jsign] [--recompile] arguments.
+# Run with ["build/dir"] [--release] arguments.
+#
+# Builds the apk from source with the Android SDK build-tools:
+#   aapt2 (resources + manifest) -> javac -> d8 (dex) -> zipalign -> apksigner
+#
+# Environment:
+#   ANDROID_HOME / ANDROID_SDK_ROOT  Android SDK (build-tools and a platform are required)
+#   DROID_TOOLS                      explicit build-tools directory (optional)
+#   DROID_PLATFORM                   explicit platforms/android-N directory (optional)
+#   JAVA_HOME                        JDK 17+ (optional, javac from PATH otherwise)
+#   ONS_KEYSTORE, ONS_KEYSTORE_PASS, ONS_KEY_ALIAS
+#                                    signing key (default: ~/.android/debug.keystore,
+#                                    generated on first use)
 #
 # Consult LICENSE file for licensing terms and copyright holders.
 #
@@ -14,379 +26,207 @@ pushd "$(dirname "$0")" &>/dev/null
 SCRIPTS="$(pwd)"
 popd &>/dev/null
 
-if [ "$1" == "" ]; then
+WORK=""
+RELEASE=false
+for arg in "$@"; do
+  case "$arg" in
+    --release) RELEASE=true ;;
+    --*) echo "Unknown option $arg"; exit 1 ;;
+    *) WORK="$arg" ;;
+  esac
+done
+
+if [ "$WORK" == "" ]; then
   WORK="$SCRIPTS/../DerivedData"
-else
-  WORK="$1"
 fi
 
-RECOMPILE=false
-JAVASIGN=false
+MIN_SDK=24
+TARGET_SDK=35
 
-if [ "$2" == "--recompile" ] || [ "$3" == "--recompile" ]; then
-  RECOMPILE=true
-fi
-if [ "$2" == "--jsign" ] || [ "$3" == "--jsign" ]; then
-  JAVASIGN=true
-fi
-
-pushd "$WORK" &>/dev/null
+pushd "$WORK" &>/dev/null || { echo "Invalid work directory $WORK!"; exit 1; }
 WORK="$(pwd)"
 popd &>/dev/null
 
-if [ ! -d "$WORK" ] || [ ! -d "$SCRIPTS/../Resources/Droid" ]; then
+DROID="$SCRIPTS/../Resources/Droid"
+if [ ! -d "$DROID" ]; then
   echo "Invalid launch directory!"
   exit 1
 fi
 
 PKGPATH="$WORK/Droid-package"
-SDLACTPATH="$PKGPATH/src/SDLActivity.java"
-ONSACTPATH="$PKGPATH/src/ONSActivity.java"
-SDLJPATH="$PKGPATH/src/SDL.java"
-SDLAUDIOPATH="$PKGPATH/src/SDLAudioManager.java"
-SDLCTRLPATH="$PKGPATH/src/SDLControllerManager.java"
-HIDDEVPATH="$PKGPATH/src/HIDDevice.java"
-HIDBLEPATH="$PKGPATH/src/HIDDeviceBLESteamController.java"
-HIDMGRPATH="$PKGPATH/src/HIDDeviceManager.java"
-HIDUSBPATH="$PKGPATH/src/HIDDeviceUSB.java"
-LIBPATH="$PKGPATH/lib"
-BINPATH="$PKGPATH/bin"
-RESPATH="$PKGPATH/res"
-ARSCPATH="$PKGPATH/bin/resources.arsc"
-MANPATH="$PKGPATH/bin/AndroidManifest.xml"
-TXTMANPATH="$PKGPATH/AndroidManifest.xml"
-APTPATH="$PKGPATH/apt"
-UNSIGNED_APK="$PKGPATH/unsigned.apk"
+STAGE="$PKGPATH/stage"
 SIGNED_APK="$PKGPATH/onscripter-ru.apk"
-
-KEYSTORE="$PKGPATH/Test.keystore"
-CERTPATH="$PKGPATH/cert.pem"
-KEYPATH="$PKGPATH/key.pem"
 
 echo "Working in $WORK"
 
-rm -rf "$WORK/Droid-package" 
-cp -r "$SCRIPTS/../Resources/Droid" "$WORK/Droid-package" || exit 1
+# ---------- Tool discovery ----------
 
-if [ -f "$WORK/onscripter-ru" ]; then 
-  echo "Proceeding with single arch mode..."
-  ARCH="$(basename "$WORK")"
-  if [ "$ARCH" == "Droid-arm" ]; then
-    echo "Found armeabi-v7a engine, copying..."
-    mkdir -p "$PKGPATH/lib/armeabi-v7a" || exit 1
-    cp "$WORK/onscripter-ru" "$PKGPATH/lib/armeabi-v7a/libmain.so" || exit 1
-  elif [ "$ARCH" == "Droid-aarch64" ]; then
-    echo "Found arm64-v8a engine, copying..."
-    mkdir -p "$PKGPATH/lib/arm64-v8a" || exit 1
-    cp "$WORK/onscripter-ru" "$PKGPATH/lib/arm64-v8a/libmain.so" || exit 1
-  elif [ "$ARCH" == "Droid-i386" ]; then
-    echo "Found x86 engine, copying..."
-    mkdir -p "$PKGPATH/lib/x86" || exit 1
-    cp "$WORK/onscripter-ru" "$PKGPATH/lib/x86/libmain.so" || exit 1
-  else
-    echo "Unknown architecture: $ARCH, check your $WORK folder!"
+SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+
+if [ -z "$DROID_TOOLS" ]; then
+  if [ -z "$SDK" ] || [ ! -d "$SDK/build-tools" ]; then
+    echo "Unable to find droid build tools, please provide ANDROID_HOME or DROID_TOOLS variable!"
     exit 1
   fi
+  DROID_TOOLS="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
+fi
+
+if [ -z "$DROID_PLATFORM" ]; then
+  if [ -z "$SDK" ] || [ ! -d "$SDK/platforms" ]; then
+    echo "Unable to find droid platform, please provide ANDROID_HOME or DROID_PLATFORM variable!"
+    exit 1
+  fi
+  DROID_PLATFORM="$SDK/platforms/$(ls "$SDK/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -1)"
+fi
+
+ANDROID_JAR="$DROID_PLATFORM/android.jar"
+AAPT2="$DROID_TOOLS/aapt2"
+D8="$DROID_TOOLS/d8"
+ZIPALIGN="$DROID_TOOLS/zipalign"
+APKSIGNER="$DROID_TOOLS/apksigner"
+
+if [ -n "$JAVA_HOME" ]; then
+  JAVA_PATH="$JAVA_HOME/bin/"
+else
+  JAVA_PATH=""
+fi
+JAVAC="${JAVA_PATH}javac"
+KEYTOOL="${JAVA_PATH}keytool"
+
+for tool in "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER" "$ANDROID_JAR"; do
+  if [ ! -f "$tool" ]; then
+    echo "Unable to find $tool!"
+    exit 1
+  fi
+done
+
+for tool in "$JAVAC" "$KEYTOOL" zip; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Unable to find $tool, which is required to create apk!"
+    exit 1
+  fi
+done
+
+echo "Using droid build-tools from $DROID_TOOLS"
+echo "Using droid platform from $DROID_PLATFORM"
+
+rm -rf "$PKGPATH"
+mkdir -p "$STAGE" || exit 1
+
+# ---------- Native libraries ----------
+
+# Build directory name -> apk abi
+copy_engine() {
+  local dir="$1"
+  local abi=""
+  case "$(basename "$dir")" in
+    Droid-arm)     abi="armeabi-v7a" ;;
+    Droid-aarch64) abi="arm64-v8a" ;;
+    Droid-i386)    abi="x86" ;;
+    Droid-x86_64)  abi="x86_64" ;;
+    *)
+      echo "Unknown architecture: $(basename "$dir"), check your $WORK folder!"
+      exit 1
+      ;;
+  esac
+  echo "Found $abi engine, copying..."
+  mkdir -p "$STAGE/lib/$abi" || exit 1
+  cp "$dir/onscripter-ru" "$STAGE/lib/$abi/libmain.so" || exit 1
+}
+
+if [ -f "$WORK/onscripter-ru" ]; then
+  echo "Proceeding with single arch mode..."
+  copy_engine "$WORK"
 else
   echo "Proceeding with multi arch mode..."
   COPIED=false
-  if [ -f "$WORK/Droid-arm/onscripter-ru" ]; then
-    echo "Found armeabi-v7a engine, copying..."
-    mkdir -p "$PKGPATH/lib/armeabi-v7a" || exit 1
-    cp "$WORK/Droid-arm/onscripter-ru" "$PKGPATH/lib/armeabi-v7a/libmain.so" || exit 1
-    COPIED=true
-  fi
-  if [ -f "$WORK/Droid-aarch64/onscripter-ru" ]; then
-    echo "Found arm64-v8a engine, copying..."
-    mkdir -p "$PKGPATH/lib/arm64-v8a" || exit 1
-    cp "$WORK/Droid-aarch64/onscripter-ru" "$PKGPATH/lib/arm64-v8a/libmain.so" || exit 1
-    COPIED=true
-  fi
-  if [ -f "$WORK/Droid-i386/onscripter-ru" ]; then
-    echo "Found x86 engine, copying..."
-    mkdir -p "$PKGPATH/lib/x86" || exit 1
-    cp "$WORK/Droid-i386/onscripter-ru" "$PKGPATH/lib/x86/libmain.so" || exit 1
-    COPIED=true
-  fi
+  for dir in "$WORK"/Droid-arm "$WORK"/Droid-aarch64 "$WORK"/Droid-i386 "$WORK"/Droid-x86_64; do
+    if [ -f "$dir/onscripter-ru" ]; then
+      copy_engine "$dir"
+      COPIED=true
+    fi
+  done
   if ! $COPIED ; then
     echo "Failed to find any engine, aborting!"
     exit 1
   fi
 fi
 
-# Further code requires at least one of:
-# $PKGPATH/lib/arm64-v8a/libmain.so
-# $PKGPATH/lib/armeabi-v7a/libmain.so
-# $PKGPATH/lib/x86/libmain.so
+# ---------- Resources and manifest ----------
 
-compile_sources() {
-  echo "Compiling sources..."
-  
-  OBJPATH="$PKGPATH/obj"
-  rm -rf "$OBJPATH"
-  
-  mkdir -p "$OBJPATH"
-  "$JAVAC" -source 1.7 -target 1.7 -classpath "$CLASSPATH" -Xlint:deprecation -d "$OBJPATH" "$SDLACTPATH" "$SDLJPATH" "$SDLAUDIOPATH" "$SDLCTRLPATH" "$ONSACTPATH" "$HIDDEVPATH" "$HIDBLEPATH" "$HIDMGRPATH" "$HIDUSBPATH"
-
-  if (( $? )); then
-    exit 1
-  fi
-
-  rm -rf "$BINPATH"
-  mkdir -p "$BINPATH"
-  "$DX" --dex --output="$BINPATH/classes.dex" "$OBJPATH"
-  if (( $? )); then
-    exit 1
-  fi
-  
-  rm -rf "$OBJPATH"
-  echo "Compiling sources successful!"
-}
-
-create_apk() {
-  echo "Creating APK..."
-  rm -f "$UNSIGNED_APK"
-  rm -f "$SIGNED_APK"
-  
-  if [ "$RECOMPILE" != "true" ]; then
-    rm -rf "$APTPATH"
-    
-    mkdir -p "$APTPATH"
-    cp "$MANPATH" "$APTPATH/"
-    cp "$BINPATH/classes.dex" "$APTPATH/"
-    cp "$ARSCPATH" "$APTPATH/"
-    cp -a "$LIBPATH" "$APTPATH/"
-    cp -a "$RESPATH" "$APTPATH/"
-    
-    pushd "$APTPATH" &>/dev/null
-    find . -type f -name ".*" | xargs rm -f
-    find . -type f -name "Thumbs.db" | xargs rm -f
-    
-    zip -qry "$UNSIGNED_APK" *
-    popd &>/dev/null
-        
-    rm -rf "$APTPATH"
-  else
-    "$AAPT" package -f -M "$TXTMANPATH" -S "$RESPATH" -I "$CLASSPATH" -F "$UNSIGNED_APK" "$BINPATH"
-    if (( $? )); then
-      exit 1
-    fi
-
-    pushd "$PKGPATH" &>/dev/null
-    if [ -f "lib/arm64-v8a/libmain.so" ]; then
-      "$AAPT" add "$UNSIGNED_APK" "lib/arm64-v8a/libmain.so"
-    fi
-    if [ -f "lib/armeabi-v7a/libmain.so" ]; then
-      "$AAPT" add "$UNSIGNED_APK" "lib/armeabi-v7a/libmain.so"
-    fi
-    if [ -f "lib/x86/libmain.so" ]; then
-      "$AAPT" add "$UNSIGNED_APK" "lib/x86/libmain.so"
-    fi
-    popd &>/dev/null
-    
-    # Now update binary resources and manifest
-    rm -rf "$APTPATH"
-    
-    mkdir -p "$APTPATH"
-    pushd "$APTPATH" &>/dev/null
-    unzip -q "$UNSIGNED_APK"
-    
-    rm -f "$MANPATH"
-    rm -f "$ARSCPATH"
-    
-    mv "AndroidManifest.xml" "$MANPATH"
-    mv "resources.arsc" "$ARSCPATH"
-    
-    rm -rf "$APTPATH"
-  fi
-  
-  echo "APK creation successful!"
-}
-
-sign_apk() {
-  echo "Signing APK..."
-  if [ "$JAVASIGN" != "true" ]; then
-    rm -rf "$APTPATH"
-    
-    mkdir -p "$APTPATH"
-    pushd "$APTPATH" &>/dev/null
-    unzip -q "$UNSIGNED_APK"
-    
-    files=( $(find * -type f) )
-    
-    mkdir META-INF
-    
-    # MANIFEST.MF
-    printf "Manifest-Version: 1.0\r\n" > META-INF/MANIFEST.MF
-    printf "Created-By: 9.6.96 (Xtova Corporation)\r\n\r\n" >> META-INF/MANIFEST.MF
-    
-    digests=()
-    
-    for f in "${files[@]}"; do
-      hash=$(openssl sha1 -binary "$f" | openssl base64)
-      hash256=$(openssl sha256 -binary "$f" | openssl base64)
-      digest="Name: $f\r\nSHA-256-Digest: $hash256\r\nSHA1-Digest: $hash\r\n\r\n"
-      digests+=("$digest")
-      printf "$digest" >> META-INF/MANIFEST.MF
-    done
-    
-    # SELFSIGN.SF
-    printf "Signature-Version: 1.0\r\n" > META-INF/SELFSIGN.SF
-    hash=$(openssl sha1 -binary "META-INF/MANIFEST.MF" | openssl base64)
-    hash256=$(openssl sha256 -binary "META-INF/MANIFEST.MF" | openssl base64)
-    printf "SHA-256-Digest-Manifest: $hash256\r\n" >> META-INF/SELFSIGN.SF
-    printf "SHA1-Digest-Manifest: $hash\r\n" >> META-INF/SELFSIGN.SF
-    printf "Created-By: 9.6.96 (Xtova Corporation)\r\n\r\n" >> META-INF/SELFSIGN.SF
-    
-    dignum="${#digests[@]}"
-    
-    for ((i=0; $i<$dignum; i++)); do
-      digest="${digests[$i]}"
-      file="${files[$i]}"
-      hash=$(printf "$digest" | openssl sha1 -binary | openssl base64)
-      hash256=$(printf "$digest" | openssl sha256 -binary | openssl base64)
-      printf "Name: $file\r\nSHA-256-Digest: $hash256\r\nSHA1-Digest: $hash\r\n\r\n" >> META-INF/SELFSIGN.SF
-    done
-    
-    # SELFSIGN.RSA
-    rm -f "$KEYPATH"
-    rm -f "$CERTPATH"
-    case $(uname) in
-      MINGW32*)
-        openssl req -x509 -newkey rsa:2048 -keyout "$KEYPATH" -out "$CERTPATH" -days 3650 -nodes -subj "//C=GB\ST=Unknown\L=Unknown\O=Xtova Corporation\OU=Selfsign\CN=Unknown"
-        ;;
-      *)
-        openssl req -x509 -newkey rsa:2048 -keyout "$KEYPATH" -out "$CERTPATH" -days 3650 -nodes -subj "/C=GB/ST=Unknown/L=Unknown/O=Xtova Corporation/OU=Selfsign/CN=Unknown"
-        ;;
-    esac
-    openssl smime -sign -noattr -in META-INF/SELFSIGN.SF -outform der -out META-INF/SELFSIGN.RSA -inkey "$KEYPATH" -signer "$CERTPATH" -md sha1
-    if (( $? )); then
-      exit 1
-    fi
-    
-    rm -f "$KEYPATH"
-    rm -f "$CERTPATH"
-    
-    zip -qry "$SIGNED_APK" *
-    popd &>/dev/null
-
-    rm -rf "$APTPATH"
-  else
-    rm -f "$KEYSTORE"
-    "$JAVAKEY" -genkeypair -validity 10000 \
-      -dname "CN=GB, OU=Selfsign, O=Xtova Corporation, L=Unknown, S=Unknown, C=Unknown" \
-      -keystore "$KEYSTORE" -storepass password -keypass password -alias Test -keyalg RSA -v
-    if (( $? )); then
-      exit 1
-    fi
-
-    "$JAVASIGNER" -digestalg SHA1 -sigalg SHA1withRSA -keystore "$KEYSTORE" -storepass password -keypass password -signedjar "$SIGNED_APK" "$UNSIGNED_APK" Test
-    if (( $? )); then
-      exit 1
-    fi
-    
-    rm -f "$KEYSTORE"
-  fi
-  
-  rm -f "$UNSIGNED_APK"
-  echo "APK signing successful!"
-}
-
-if [ "$RECOMPILE" != "true" ]; then
-  command -v zip >/dev/null 2>&1 
-  if (( $? )); then
-    echo "Unable to find zip, which is required to create apk!"
-    exit 1
-  fi
+VERSION_NAME="$(awk '/define VER_NUMBER/ { print $3 }' "$SCRIPTS/../Resources/Support/Version.hpp")"
+VERSION_CODE="${VERSION_NAME%%-*}"
+VERSION_CODE="${VERSION_CODE//[^0-9]/}"
+if [ "$VERSION_CODE" == "" ]; then
+  VERSION_CODE=1
 fi
 
-if [ "$JAVASIGN" != "true" ]; then
-  command -v openssl >/dev/null 2>&1 
-  if (( $? )); then
-    echo "Unable to find openssl, which is required to sign apk!"
+echo "Compiling resources..."
+"$AAPT2" compile --dir "$DROID/res" -o "$PKGPATH/res.zip" || exit 1
+
+LINK_ARGS=()
+if ! $RELEASE; then
+  LINK_ARGS+=("--debug-mode")
+fi
+
+"$AAPT2" link -I "$ANDROID_JAR" \
+  --manifest "$DROID/AndroidManifest.xml" \
+  --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+  "${LINK_ARGS[@]}" \
+  -o "$PKGPATH/base.apk" "$PKGPATH/res.zip" || exit 1
+
+# ---------- Java sources ----------
+
+echo "Compiling sources..."
+mkdir -p "$PKGPATH/obj" "$PKGPATH/dex" || exit 1
+"$JAVAC" -source 8 -target 8 -bootclasspath "$ANDROID_JAR" -Xlint:-options -nowarn -encoding UTF-8 \
+  -d "$PKGPATH/obj" "$DROID"/src/*.java || exit 1
+
+D8_ARGS=("--debug")
+if $RELEASE; then
+  D8_ARGS=("--release")
+fi
+"$D8" "${D8_ARGS[@]}" --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output "$PKGPATH/dex" \
+  $(find "$PKGPATH/obj" -name '*.class') || exit 1
+cp "$PKGPATH/dex/classes.dex" "$STAGE/" || exit 1
+
+# ---------- Packaging ----------
+
+echo "Creating APK..."
+cp "$PKGPATH/base.apk" "$PKGPATH/unaligned.apk" || exit 1
+pushd "$STAGE" &>/dev/null
+zip -q "$PKGPATH/unaligned.apk" classes.dex || exit 1
+# Store native libraries uncompressed so zipalign can page-align them
+zip -q -0 -r "$PKGPATH/unaligned.apk" lib || exit 1
+popd &>/dev/null
+
+# -P 16 aligns uncompressed .so files to 16 KB pages (required on 16 KB page devices)
+"$ZIPALIGN" -f -P 16 4 "$PKGPATH/unaligned.apk" "$PKGPATH/aligned.apk" || exit 1
+
+echo "Signing APK..."
+KEYSTORE="${ONS_KEYSTORE:-$HOME/.android/debug.keystore}"
+KEYPASS="${ONS_KEYSTORE_PASS:-android}"
+KEYALIAS="${ONS_KEY_ALIAS:-androiddebugkey}"
+
+if [ ! -f "$KEYSTORE" ]; then
+  if [ -n "$ONS_KEYSTORE" ]; then
+    echo "Keystore $KEYSTORE does not exist!"
     exit 1
   fi
+  echo "Generating debug keystore at $KEYSTORE..."
+  mkdir -p "$(dirname "$KEYSTORE")"
+  "$KEYTOOL" -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
+    -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US" || exit 1
 fi
 
-if [ "$JAVASIGN" == "true" ] || [ "$RECOMPILE" == "true" ]; then
-  if [ -z "$JAVA_PATH" ]; then
-    JAVAC="$(which javac)"
-    if [ "$JAVAC" != "" ]; then
-      JAVA_PATH="$(dirname "$JAVAC")"
-    fi
-    if [ "$JAVA_PATH" == "" ]; then
-      pushd "/C/Program Files (x86)/Java/"jdk* &>/dev/null
-      if (( $? )); then
-        echo "Unable to find JDK, please provide JAVA_PATH variable!"
-        popd &>/dev/null
-        exit 1
-      else
-        JAVA_PATH="$(pwd)/bin"
-        popd &>/dev/null
-      fi
-    fi
-  fi
-  
-  echo "Using jdk from $JAVA_PATH"
-  
-  JAVAC="$JAVA_PATH/javac"
-  JAVAKEY="$JAVA_PATH/keytool"
-  JAVASIGNER="$JAVA_PATH/jarsigner"
+"$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KEYPASS" --key-pass "pass:$KEYPASS" \
+  --ks-key-alias "$KEYALIAS" --out "$SIGNED_APK" "$PKGPATH/aligned.apk" || exit 1
+"$APKSIGNER" verify "$SIGNED_APK" || exit 1
 
-  if [ "$RECOMPILE" == "true" ]; then
-
-    if [ -z "$DROID_TOOLS" ]; then
-      pushd "/C/droid/build-tools/"*/ &>/dev/null
-      if (( $? )); then
-        echo "Unable to find droid build tools, please provide DROID_TOOLS variable!"
-        popd &>/dev/null
-        exit 1
-      else
-        DROID_TOOLS="$(pwd)"
-        popd &>/dev/null
-      fi
-    fi
-
-    echo "Using droid build-tools from $DROID_TOOLS"
-    
-    DX="$DROID_TOOLS/dx"
-    AAPT="$DROID_TOOLS/aapt"
-
-    if [ -z "$DROID_PLATFORM" ]; then
-      pushd "/C/droid/platforms/android-"*/ &>/dev/null
-      if (( $? )); then
-        echo "Unable to find droid platform, please provide DROID_PLATFORM variable!"
-        popd &>/dev/null
-        exit 1
-      else
-        DROID_PLATFORM="$(pwd)"
-        popd &>/dev/null
-      fi
-    fi
-
-    echo "Using droid droid platform from $DROID_PLATFORM"
-    
-    if [ ! -f "$DX" ]; then
-      if [ -f "$DX.bat" ]; then
-        DX="$DX.bat"
-      elif [ -f "$DX.exe" ]; then
-        DX="$DX.exe"
-      elif [ -f "$DX.sh" ]; then
-        DX="$DX.sh"
-      else
-        echo "Unable to find dx tool, please provide valid DROID_PLATFORM variable!"
-        exit 1
-      fi
-    fi
-
-    CLASSPATH="$DROID_PLATFORM/android.jar"
-
-    compile_sources
-  fi
-fi
-
-create_apk
-sign_apk
+rm -rf "$STAGE" "$PKGPATH/obj" "$PKGPATH/dex" "$PKGPATH/res.zip" "$PKGPATH/base.apk" \
+  "$PKGPATH/unaligned.apk" "$PKGPATH/aligned.apk"
 
 echo "Please grab your apk at $SIGNED_APK"
 

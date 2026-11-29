@@ -9,7 +9,7 @@ This document does not cover all the compilation steps for every platform, but t
 - Debian Linux 9 (x86_64)
 - Ubuntu Linux 18.04 (x86_64)
 - Windows XP SP3 (i686 SSE3)
-- Android 4.1 (i386 SSE3, armv7, aarch64)
+- Android 7.0 (aarch64, x86_64, armv7, i386)
 
 Build stacks use a shared dependency compilation system called **onscrlib** (see `Dependencies` folder for more details). The supported build stacks are as follows:
 
@@ -150,13 +150,23 @@ As an alternative to Codelite you may use CLion IDE created by JetBrains. Copy t
 
 #### Android
 
-**Prerequisities**:
+Android builds target **Android 7.0+ (API 24)** with **targetSdk 35**, for the `arm64-v8a`, `x86_64`, `armeabi-v7a`, and `x86` ABIs. They are cross-compiled with a modern NDK (r29) on a Linux or macOS host (on Windows use WSL, e.g. Ubuntu 24.04). Building from MSYS2 is not supported.
 
-- everything necessary to build a hosted engine
-- openssl command line tool
-- zip command line tool (pacman -S zip in msys2)
-- wget or curl command line tool
-- libtool for libunwind compilation
+**Prerequisites**:
+
+- everything necessary to build a hosted engine (`build-essential autoconf automake libtool pkg-config cmake nasm yasm gettext texinfo gperf` on Ubuntu)
+- `zip`, `unzip`, `wget` or `curl` command line tools
+- JDK 17 or newer (e.g. `openjdk-21-jdk-headless`)
+- Android SDK command line tools with these packages:
+    ```
+    sdkmanager "ndk;29.0.14206865" "build-tools;36.1.0" "platforms;android-36" "platform-tools"
+    ```
+    `ANDROID_HOME` must point to the SDK. If the NDK cannot be found (`ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, or `$ANDROID_HOME/ndk/<rev>`), `Scripts/ndktoolchain.sh` downloads NDK r29 into the build directory.
+
+On WSL, build in the Linux filesystem (not under `/mnt/c`), and run the build with a Linux-only `PATH`. The Windows directories WSL adds to `PATH` contain spaces and Git-for-Windows tools that break old autotools scripts:
+```
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+```
 
 **Basic compilation guide**:
 
@@ -164,9 +174,9 @@ This guide is useful for development when targeting a single device with a singl
 
 1. Run configure for your target architecture:
 ```
-./configure --droid-build --droid-arch=arm
+./configure --droid-build --droid-arch=arm64 --release-build
 ```
-The target architecture is one of arm, arm64, and x86. Please note, that the configure script will download and setup the ndk for any architecure if necessary on every run. All the normal configure options from the beginning of the document apply.
+The target architecture is one of arm64 (default), x86_64, arm, and x86. `--release-build` is required to run retail games that ship a compiled `.file` script; development builds only load plain `0.txt` scripts. All the normal configure options from the beginning of the document apply.
 2. Make the engine:
 ```
 make -j8
@@ -180,117 +190,48 @@ make apk
 
 To compile for multiple architectures (i.e. create a FAT apk file) for deployment you could either use `./Scripts/quickdroid.tool` tool or run the following commands manually:
 ```
-./configure --droid-build --droid-arch=arm
+./configure --droid-build --droid-arch=arm64 --release-build
 make
-./configure --droid-build --droid-arch=arm64
-make
-./configure --droid-build --droid-arch=x86
+./configure --droid-build --droid-arch=x86_64 --release-build
 make
 make apkall
 ```
 
 `./Scripts/quickdroid.tool` accepts the following arguments:
 - `--normal` — normal developer build (default)
-- `--release` — stripped release build
+- `--release` — stripped release build with a non-debuggable apk
 - `--debug` — debug build
+
+Set `DROID_ARCHS` to build a subset, e.g. `DROID_ARCHS="arm64 x86_64" ./Scripts/quickdroid.tool --release`.
+
+**How the toolchain and apk are built**:
+
+- `Scripts/ndktoolchain.sh` generates a small wrapper toolchain per architecture in `DerivedData/ndk/toolchain-<arch>/bin` (`<triple>-clang`, `<triple>-ar`, …). Each wrapper calls the NDK's clang with `--target=<triple>24` or the matching `llvm-*` tool. configure and onscrlib use them like the old standalone toolchains.
+- `Scripts/apkbuild.tool` compiles the manifest and resources with `aapt2`, the Java sources in `Resources/Droid/src` with `javac` and `d8`, aligns the apk with `zipalign -P 16` (16 KB page devices), and signs it with `apksigner`. Without `ONS_KEYSTORE` it signs with `~/.android/debug.keystore`, which is generated on first use. Pass `--release` (or `make apk APKFLAGS=--release`) for a non-debuggable apk.
+
+**Installing and game data**:
+
+```
+adb install -r DerivedData/Droid-package/onscripter-ru.apk
+adb push <game folder>/. /sdcard/ONScripter-RU/
+```
+
+The engine reads game data and stores saves (`SaveData/`) in `<shared storage>/ONScripter-RU/`. On first start the app asks for the "All files access" permission, which Android 11+ requires to read that folder; Android 6.0–10 asks for the storage permission instead. No root is needed. For very large game folders, `tar -cf - <dir> | adb exec-in "tar -xf - -C /sdcard/ONScripter-RU"` is more reliable than `adb push`. Afterwards, check that file sizes match on both sides.
+
+**Touch controls**: a tap is a left click, and a **two-finger tap or the Back button/gesture is a right click** (Escape), which opens the menu and closes info screens such as the game file verification screen. A two-finger swipe scrolls; three-finger swipes send skip (right), `A` (left), `Tab` (down) and mute (up). Holding the translucent ⏩ button in the top-right corner fast-forwards, the same as holding Ctrl.
 
 **Debugging the binaries**:
 
-It is recommended to debug using IDA Pro.
-
-1. Setting Java debugger in order to properly start the application. It is worth checking the [official documentation](https://www.hex-rays.com/products/ida/support/tutorials/debugging_dalvik.pdf) first.
-   
-    1. Open classes.dex in (32-bit) IDA Pro by dragging onscripter-ru.apk into its main window
-    2. Put a breakpoint on `_def_Activity__init_@V`
-    3. Go to `Debugger` → `Debugger options` → Set specific options and fill adb path
-    4. Launch the debugger and specify source path mapping (`.` → `path/to/onscripter/sources`)
-
-2. Setting hardware debugger in order to debug the binary.
-
-    1. Open `libmain.so` in IDA Pro by dragging `onscripter-ru.apk` into its main window
-    2. Set debugger to `Remote Linux Debugger`
-    3. Upload a correct android debugger server to the device (e.g. to `/data/debug/`):
-        - `android_server` — for arm
-        - `android_server64` — for arm64
-        - `android_x86_server` — for x86
-
-        You may use the following command:
-        ```
-        adb push android_server /data/debug/
-        ```
-
-    4. Set debugger executable permissions to 0777 and run the debugger (use adb shell).
-    5. Set `Debugger` → `Process` options parameters:
-        - Application and Input file to your device libmain.so path, e.g.:
-            ```
-            /data/app-lib/org.umineko_project.onscripter_ru-1/libmain.so
-            ```
-        - Hostname to your device IP address, e.g.:
-            ```
-            192.168.1.111
-            ```
-        - Directory to your src directory, e.g.:
-            ```
-            path/to/onscripter/sources
-            ```
-    6. Ignore any warnings.
-    7. Add a breakpoint to `SDL_main`
-
-3. Using the debugger.
-
-    1. Start the process in IDA Java instance
-    2. Attach to the process in IDA Native instance
-    3. Detach from the process in IDA Java instance (or just ignore it)
-    4. Enjoy
+The development apk is debuggable, so Android Studio's "Profile or Debug APK" (LLDB) can attach to `libmain.so`; release builds without `--strip-binary` keep their symbols. The logs are generated with ONScripter-RU and SDL tags:
+```
+adb logcat | grep -E '(ONScripter-RU|SDL|APPLICATION)'
+```
+`APPLICATION` is the SDL_gpu log tag.
 
 **NOTES**:
 
-- No Java installation, Android SDK, or tools are necessary to build onscripter-ru
-- Only arm-v7a, aarch64, and x86 binaries are compiled
-- Building on Linux and Windows systems is mostly untested
-- Building standalone onscrlib package may fail on Windows due to `%PATH%`/`$PATH` design
-- Source level debugging may not always be available
-- The logs are generated with ONScripter-RU and SDL tags:
-```
-adb logcat | grep -E '(ONScripter-RU|SDL)'
-```
-
-#### Building Android Java sources
-
-Even though all the Java-dependent files are provided in compiled form you may rebuild them.
-
-1. Download [Java SE Development Kit](http://www.oracle.com/technetwork/java/javase/downloads/jdk8-downloads-2133151.html) (not Java RE) for your platform.
-2. Download [Android command line tools](https://developer.android.com/studio/index.html#downloads) for your platform (avoid Android Studio itself).
-3. Extract the downloaded tools some folder e.g. `$HOME/droid/tools`
-4. Install the following packages:
-    - `tools` (Android SDK Tools)
-    - `platform-tools` (Android SDK Platform-tools)
-    - `build-tools;26.0.0` (Android SDK Build-tools)
-    - `platforms;android-26` (Android 8.0 (API 26) → SDK Platform (others are not tested))
-
-    On Windows run android.bat and manually uncheck everything else.  
-    On Other platforms you could run the following command:
-    ```
-    ./bin/sdkmanager tools platform-tools 'platforms;android-26' 'build-tools;26.0.0'
-    ```
-
-5. Recompile the resources by running the following command:
-    ```
-    ./Scripts/apkbuild.sh DerivedData --recompile
-    ```
-
-    The following arguments are supported:
-
-    - `--recompile` — rebuilds Java/Android sources
-    - `--jsign` — signs apk file with jarsigner
-
-    The following environment variables are supported:
-
-    - `JAVA_PATH` — path to `bin/javac`
-    - `DROID_TOOLS` — path to `aapt` tool
-    - `DROID_PLATFORM` — path to `android.jar`
-
-You will have to copy the recompiled binaries from `DerivedData/Droid-package/bin` to `Resources/Droid/bin` for later usage without the need to recompile and building by running `make apk` or `make apkall`.
+- The Java layer in `Resources/Droid/src` is SDL 2.0.9's `org.libsdl.app`, with backported fixes for modern Android (USB/receiver flags, lifecycle), and Back mapped to Escape. `ONSLauncherActivity` handles storage permission before starting the engine.
+- Building on macOS hosts should work but is untested; Windows hosts must use WSL.
 
 #### Linux Ubuntu 18.04/Debian 9/SteamOS
 

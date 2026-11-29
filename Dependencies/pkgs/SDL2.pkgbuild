@@ -9,6 +9,7 @@ sources=(
     'SDL2-eventloop-mac.patch'
     'SDL2-force-metal-ios.patch'
     'SDL2-sensor-ios.patch'
+    'SDL2-droid-looper-pollonce.patch'
 )
 hashes=(
     '255186dc676ecd0c1dbf10ec8a2cc5d6869b5079d8a38194c2aecdff54b324b1'
@@ -18,6 +19,7 @@ hashes=(
     '8d86b718ec4ebea6cc49d7457d02cc23eef90a73ef325dadf462e03bc15673b6'
     '56c704a533320c3f4c61f334420fbc9881938e00c5fd2e5bbc98a6a7309ea9fc'
     '39ee540876ac2bbd1d9595df186b77a174a0507a048853252e8fd60df1df5f04'
+    '2417f1767140a6d3a97ee6e32549a218396549868df3546b949671d678aa9c73'
 )
 
 cflags="-O3"
@@ -75,6 +77,8 @@ prebuild() {
             apply_patch "${sources[4]}"
         ;;
         droid)
+            # ALooper_pollAll is unavailable in NDK r27+
+            apply_patch "${sources[7]}"
             export CC="$(getCC)"
             export CXX="$(getCXX)"
         ;;
@@ -87,6 +91,10 @@ compile() {
     case $(getTarget) in
         darwin-iOS)
             cp include/SDL_config_iphoneos.h include/SDL_config.h
+        ;;
+        droid)
+            # Modern clang flags C99 mixed declarations in SDL's own android code
+            sed -e 's/-Werror=declaration-after-statement//g' Makefile > Makefile.droid && mv Makefile.droid Makefile
         ;;
     esac
 

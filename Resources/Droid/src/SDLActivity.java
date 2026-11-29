@@ -38,6 +38,11 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     private static final String TAG = "ONScripter-RU";
 
     public static boolean mIsResumedCalled, mIsSurfaceReady, mHasFocus;
+    // Backported from SDL 2.0.10+: on Android 7.0+ the native thread is paused/resumed
+    // in onStop/onStart instead of onPause/onResume and on focus loss. Transient focus
+    // loss (system dialogs, notification shade, immersive mode hint) must not pause the
+    // engine, it releases its GL context on pause.
+    public static final boolean mHasMultiWindow = (Build.VERSION.SDK_INT >= 24);
 
     // Cursor types
     private static final int SDL_SYSTEM_CURSOR_NONE = -1;
@@ -305,10 +310,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     }
 
     // Events
-    @Override
-    protected void onPause() {
-        Log.v(TAG, "onPause()");
-        super.onPause();
+    protected void pauseNativeThread() {
         mNextNativeState = NativeState.PAUSED;
         mIsResumedCalled = false;
 
@@ -316,17 +318,10 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
            return;
         }
 
-        if (mHIDDeviceManager != null) {
-            mHIDDeviceManager.setFrozen(true);
-        }
-
         SDLActivity.handleNativeState();
     }
 
-    @Override
-    protected void onResume() {
-        Log.v(TAG, "onResume()");
-        super.onResume();
+    protected void resumeNativeThread() {
         mNextNativeState = NativeState.RESUMED;
         mIsResumedCalled = true;
 
@@ -334,11 +329,51 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
            return;
         }
 
+        SDLActivity.handleNativeState();
+    }
+
+    @Override
+    protected void onPause() {
+        Log.v(TAG, "onPause()");
+        super.onPause();
+
+        if (mHIDDeviceManager != null) {
+            mHIDDeviceManager.setFrozen(true);
+        }
+        if (!mHasMultiWindow) {
+            pauseNativeThread();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        Log.v(TAG, "onResume()");
+        super.onResume();
+
         if (mHIDDeviceManager != null) {
             mHIDDeviceManager.setFrozen(false);
         }
+        if (!mHasMultiWindow) {
+            resumeNativeThread();
+        }
+    }
 
-        SDLActivity.handleNativeState();
+    @Override
+    protected void onStop() {
+        Log.v(TAG, "onStop()");
+        super.onStop();
+        if (mHasMultiWindow) {
+            pauseNativeThread();
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        Log.v(TAG, "onStart()");
+        super.onStart();
+        if (mHasMultiWindow) {
+            resumeNativeThread();
+        }
     }
 
     public static int getCurrentOrientation() {
@@ -381,11 +416,11 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         if (hasFocus) {
            mNextNativeState = NativeState.RESUMED;
            SDLActivity.getMotionListener().reclaimRelativeMouseModeIfNeeded();
-        } else {
+           SDLActivity.handleNativeState();
+        } else if (!mHasMultiWindow) {
            mNextNativeState = NativeState.PAUSED;
+           SDLActivity.handleNativeState();
         }
-
-        SDLActivity.handleNativeState();
 
         if(android.os.Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && hasFocus) {
             getWindow().getDecorView().setSystemUiVisibility(
@@ -436,9 +471,19 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         // Now wait for the SDL thread to quit
         if (SDLActivity.mSDLThread != null) {
             try {
-                SDLActivity.mSDLThread.join();
+                // ONScripter-RU: bounded wait. The engine does not exit on SDL_QUIT (and is
+                // paused here), so an unbounded join() froze the UI thread: black screen with
+                // audio still playing. SDL 2.0.9 cannot restart inside this process, so if the
+                // engine is still running, end the process; the next launch starts clean.
+                SDLActivity.mSDLThread.join(3000);
             } catch(Exception e) {
                 Log.v(TAG, "Problem stopping thread: " + e);
+            }
+            if (SDLActivity.mSDLThread.isAlive()) {
+                Log.w(TAG, "SDL thread did not quit, killing the process");
+                super.onDestroy();
+                android.os.Process.killProcess(android.os.Process.myPid());
+                return;
             }
             SDLActivity.mSDLThread = null;
 
@@ -464,8 +509,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             return;
         }
 
-        // Default system back button behavior.
-        super.onBackPressed();
+        // ONScripter-RU: never finish the activity on Back (see dispatchKeyEvent). If Back
+        // reaches here by another path, deliver it as Escape too. The engine has its own
+        // exit dialog.
+        if (!mBrokenLibraries) {
+            onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
+            onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
+        }
     }
 
     // Called by JNI from SDL.
@@ -505,6 +555,19 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             ) {
             return false;
         }
+        // ONScripter-RU: Back (button or gesture) acts as Escape, which the engine treats as a
+        // right click (open the menu, cancel, leave info screens). Letting Android handle it would
+        // finish the activity while the native thread keeps running, and SDL 2.0.9 cannot start
+        // again inside that process. Not gated on mTextEdit: the engine starts and stops text
+        // input at init, and SDL 2.0.9 leaves the hidden edit view VISIBLE (0x0) afterwards.
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
+            } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
+            }
+            return true;
+        }
         return super.dispatchKeyEvent(event);
     }
 
@@ -534,7 +597,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         // Try a transition to resumed state
         if (mNextNativeState == NativeState.RESUMED) {
-            if (mIsSurfaceReady && mHasFocus && mIsResumedCalled) {
+            if (mIsSurfaceReady && (mHasFocus || mHasMultiWindow) && mIsResumedCalled) {
                 if (mSDLThread == null) {
                     // This is the entry point to the C app.
                     // Start up the C app thread and enable sensor input for the first time

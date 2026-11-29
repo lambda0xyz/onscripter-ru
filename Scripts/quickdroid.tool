@@ -19,18 +19,26 @@ cd "$srcdir/../" || exit 1
 
 EXTRA_ARGS="--droid-build"
 EXTRA_MARGS=""
+APK_MARGS=""
 
 if [ "$1" == "--release" ]; then
   EXTRA_ARGS="$EXTRA_ARGS --release-build --strip-binary"
+  APK_MARGS="APKFLAGS=--release"
 elif [ "$1" == "--debug" ]; then
   EXTRA_MARGS="DEBUG=1"
 fi
 
-archnames=(
-  "arm"
-  "arm64"
-  "x86"
-)
+# Override with e.g. DROID_ARCHS="arm64" to build a subset
+if [ -n "$DROID_ARCHS" ]; then
+  archnames=($DROID_ARCHS)
+else
+  archnames=(
+    "arm"
+    "arm64"
+    "x86"
+    "x86_64"
+  )
+fi
 
 for arch in "${archnames[@]}"; do
   msg "Working with architecture $arch"
@@ -62,7 +70,7 @@ done
 
 msg "Getting you an apk..."
 
-make apkall
+make apkall $APK_MARGS
 if (( $? )); then
   error "Make apkall failed"
   exit 1

@@ -116,7 +116,7 @@ DEFAULT_OPT="-Os"
 DEFAULT_MACOSX_CC="clang"
 DEFAULT_DROID_CC="clang"
 DROID_BUILD=false
-DROID_ARCH=arm
+DROID_ARCH=arm64
 DROID_TOOLCHAIN=""
 CROSS_TRIPLE=""
 TOOLCHAIN_PREFIX=""
@@ -212,7 +212,7 @@ do
 	  --directx-sdk-path=DIR   enable DirectX 9 SDK support (Windows only)
 	  --prefer-clang           use clang compiler if CC is not specified
 	  --droid-build            build for droid
-	  --droid-arch=ARCH        build for droid arch: arm|arm64|x86 (default is arm)
+	  --droid-arch=ARCH        build for droid arch: arm|arm64|x86|x86_64 (default is arm64)
 	  --droid-toolchain=DIR    path to droid toolchain (default is auto)
 	  --cross=TRIPLE           cross compilation triple
 	  --embed-path=EMBED       path to compiled embed binary (default is target compile)
@@ -302,6 +302,7 @@ echo -n "Checking cpu type...      "
 ARCH=
 case "$PLATFORM" in
 *mingw32)  echo "i686";     ARCH=i686;;
+*droid*x86_64*)echo "x86_64"; ARCH=x86_64;;
 *droid*86*)echo "i386";     ARCH=i386;;
 *86_64*)   echo "x86_64";   ARCH=x86_64;;
 *86*)      ARCH=`expr "x$PLATFORM" : 'x\(.*86\).*'`; \
@@ -535,7 +536,9 @@ case "$CXX_TMP:$SYS" in
     LINK_END_GROUP="-Wl,--end-group"
     EXTRACFLAGS="$EXTRACFLAGS -fPIC"
     EXTRAOSCFLAGS="$EXTRAOSCFLAGS -DDROID"
-    EXTRAOSLDFLAGS="$EXTRAOSLDFLAGS -shared -static-libstdc++"
+    # -Bsymbolic: ffmpeg's NEON assembly references global symbols in ways
+    # ld.lld (NDK r22+) rejects in shared objects unless they bind locally.
+    EXTRAOSLDFLAGS="$EXTRAOSLDFLAGS -shared -static-libstdc++ -Wl,-Bsymbolic"
   ;;
   *g++*:"MinGW")
     LINK_START_GROUP="-Wl,--start-group"
@@ -631,20 +634,8 @@ genlink freetype
 genlink harfbuzz
 
 if [ "$SYS" == "Droid" ]; then
-  if [ "$ARCH" == "aarch64" ]; then
-    genlink unwind -aarch64
-    LINKunwindArch="$LINKunwind"
-    genlink unwind
-    LINKunwind="$LINKunwind $LINKunwindArch"
-  elif [ "$ARCH" == "arm" ]; then
-    # No arm support atm
-    LINKunwind=""
-  else
-    genlink unwind -x86
-    LINKunwindArch="$LINKunwind"
-    genlink unwind
-    LINKunwind="$LINKunwind $LINKunwindArch"
-  fi
+  # Modern NDKs ship their own unwinder; the old AOSP libunwind is no longer built.
+  LINKunwind=""
 else
 	genlink usb -1.0
   genlink epoxy
@@ -1055,11 +1046,11 @@ cat >> "$BUILD_PATH/Makefile" <<_EOF
 
 apk: binary
 	@echo "Building apk..."
-	\$(PROJECT)/Scripts/apkbuild.tool \$(BUILD_PATH)
+	\$(PROJECT)/Scripts/apkbuild.tool \$(BUILD_PATH) \$(APKFLAGS)
 
 apkall: binary
 	@echo "Building apk..."
-	\$(PROJECT)/Scripts/apkbuild.tool \$(BUILD_PATH)/../
+	\$(PROJECT)/Scripts/apkbuild.tool \$(BUILD_PATH)/../ \$(APKFLAGS)
 
 _EOF
 

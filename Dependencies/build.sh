@@ -659,7 +659,9 @@ getTargetCPU() {
             fi
         ;;
         droid)
-            if [[ $CROSS_TRIPLE == *86* ]]; then 
+            if [[ $CROSS_TRIPLE == *x86_64* ]]; then
+                echo "x86_64"
+            elif [[ $CROSS_TRIPLE == *86* ]]; then 
                 echo "x86_32"
             elif [[ $CROSS_TRIPLE == *aarch64* ]]; then
                 echo "aarch64"

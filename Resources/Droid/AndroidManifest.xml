@@ -1,11 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- minSdk/targetSdk, versions and debuggable are passed by Scripts/apkbuild.tool -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
       package="org.umineko_project.onscripter_ru"
-      android:versionCode="1"
-      android:versionName="1.0"
       android:installLocation="auto">
-    <!-- Android 4.1 -->
-    <uses-sdk android:minSdkVersion="16" android:targetSdkVersion="16" />
     <!-- OpenGL ES 2.0 (due to npot) -->
     <uses-feature android:glEsVersion="0x00020000" />
     <!-- Touchscreen support -->
@@ -16,31 +13,50 @@
     <uses-feature
         android:name="android.hardware.gamepad"
         android:required="false" />
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
     <!-- External mouse input events -->
     <uses-feature
         android:name="android.hardware.type.pc"
         android:required="false" />
-    <!-- Allow writing to external storage for game file access -->
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <!-- Game files and saves live in shared storage (<storage>/ONScripter-RU/) -->
+    <!-- Android 6.0-10: legacy storage permissions -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+    <!-- Android 11+: "All files access" -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <!-- Allow access to the vibrator -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- extractNativeLibs: SDL loads libmain.so by its path in nativeLibraryDir -->
     <application android:label="ONScripter-RU"
                  android:icon="@drawable/ic_launcher"
                  android:allowBackup="true"
                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
                  android:hardwareAccelerated="true"
-                 android:debuggable="true"
+                 android:extractNativeLibs="true"
+                 android:requestLegacyExternalStorage="true"
+                 android:enableOnBackInvokedCallback="false"
                  android:resizeableActivity="false" >
-        <activity android:name="ONSActivity"
+        <activity android:name="ONSLauncherActivity"
                   android:label="ONScripter-RU"
-                  android:configChanges="keyboardHidden|orientation|screenSize"
-                  android:screenOrientation="sensorLandscape"
-                  >
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:exported="true" >
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name="ONSActivity"
+                  android:label="ONScripter-RU"
+                  android:exported="false"
+                  android:launchMode="singleTask"
+                  android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+                  android:screenOrientation="sensorLandscape" />
     </application>
 
-</manifest> 
+</manifest>

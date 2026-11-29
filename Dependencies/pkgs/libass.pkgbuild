@@ -33,6 +33,12 @@ configopts=(
     "HARFBUZZ_LIBS=-L$outdir/lib"    
 )
 
+# libass' i386 assembly is not position independent and Android (API 23+)
+# refuses text relocations, so disable it on the legacy 32-bit x86 ABI.
+if [ "$(getTarget)" == "droid" ] && [ "$(getTargetCPU)" == "x86_32" ]; then
+    configopts_droid=('--disable-asm')
+fi
+
 configopts_win32=(
     '--build=i686-pc-mingw32'
     '--host=i686-pc-mingw32'

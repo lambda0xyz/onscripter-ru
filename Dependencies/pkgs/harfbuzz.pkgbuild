@@ -24,6 +24,8 @@ configopts=(
 )
 
 ldflags="-L$outdir/lib -lfreetype"
+# Modern NDK clang emits new warnings that harfbuzz 2.x pragmas promote to errors
+cppflags_droid="-DHB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR"
 # Xcode 10 does not have libstdc++
 if [ "$MMAC_VER_MIN" != "10.6" ]; then
     ldflags_mac_extra="-stdlib=libc++"

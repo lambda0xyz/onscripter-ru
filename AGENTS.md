@@ -55,40 +55,67 @@ Full per-platform instructions live in
 [Resources/Docs/Compilation.md](Resources/Docs/Compilation.md). Read it before
 touching the build.
 
-## Android port — status and modernization notes
+## Android port — status
 
-**The Android port is stale and almost certainly will not run on a modern
-device.** It was last targeted at Android 4.1. If you are asked to modernize it,
-these are the load-bearing facts:
+**Modernized (branch `android-modern`).** It runs on Android 15 (emulator,
+x86_64 natively and arm64 under translation). It goes from launch through the
+opening movie, the title menu and gameplay, and survives background/foreground.
+Full how-to: [Resources/Docs/Compilation.md](Resources/Docs/Compilation.md)
+(Android section). What changed and why:
+[Resources/Docs/Android-Modernization.md](Resources/Docs/Android-Modernization.md).
 
-- **API levels**: `Resources/Droid/AndroidManifest.xml` sets
-  `minSdkVersion=16` / `targetSdkVersion=16` (Android 4.1).
-- **NDK**: `Scripts/ndktoolchain.sh` downloads **NDK r20** pinned by SHA-256 per
-  host OS, and builds standalone toolchains via
-  `make_standalone_toolchain.py` — a mechanism **removed** in modern NDKs.
-  Modernizing means dropping standalone toolchains and invoking clang with
-  `--target=<triple><api>` directly.
-- **ABIs**: arm (`arm-linux-androideabi`, API 16), arm64
-  (`aarch64-linux-android`, API 21), x86 (`i686-linux-android`, API 16).
-  **No x86_64.**
-- **Java/SDL layer**: `Resources/Droid/src/` is an old fork of SDL2's
-  `org.libsdl.app` Java classes (matching SDL **2.0.9**). App class is
-  `ONSActivity extends SDLActivity`, package
-  `org.umineko_project.onscripter_ru`. A prebuilt **`classes.dex`** is checked in
-  under `Resources/Droid/bin/`.
-- **Packaging**: No Gradle. `Scripts/apkbuild.tool` builds the APK by hand using
-  `aapt` + `jarsigner`; `Scripts/quickdroid.tool` does multi-ABI "fat" APKs.
-  `make apk` / `make apkall` wrap these.
-- **Permissions/storage**: uses `WRITE_EXTERNAL_STORAGE` and direct external
-  storage paths — incompatible with scoped storage on modern Android.
-- **No Android SDK/Gradle/Java is currently required to build** — the toolchain
-  is entirely homegrown.
+Load-bearing facts:
 
-Likely modernization scope (large): new NDK + direct clang targets, SDK
-33/34+ manifest, scoped storage / SAF, regenerate the SDL Java layer against a
-current SDL2 (2.0.9 → 2.30.x changes the Java API noticeably), add x86_64,
-and ideally move to a Gradle build. Expect dependency bumps (SDL2, ffmpeg)
-to ripple through onscrlib.
+- **Build host**: Linux or macOS (on Windows, WSL Ubuntu). Requires JDK 17+ and the
+  Android SDK (`ndk;29.0.14206865`, `build-tools;36.1.0`, `platforms;android-36`)
+  via `ANDROID_HOME`.
+- **Toolchain**: `Scripts/ndktoolchain.sh` generates *shim* toolchains
+  (`DerivedData/ndk/toolchain-<arch>/bin/<triple>-clang` etc.) that call the NDK's
+  clang with `--target=<triple>24` and the `llvm-*` tools. configure and onscrlib
+  still see the old standalone-toolchain layout (`triple`/`version` files). The
+  clang wrappers demote errors that old autotools-era code hits on clang 16+
+  (implicit declarations, `register`).
+- **API levels / ABIs**: minSdk 24, targetSdk 35. ABIs arm64-v8a (default),
+  x86_64, armeabi-v7a, x86.
+- **Retail games need `--release-build`**: only `PUBLIC_RELEASE` builds load the
+  compiled `.file` scripts; develop builds look for `0.txt`.
+- **Java/SDL layer**: `Resources/Droid/src/` is SDL **2.0.9**'s `org.libsdl.app`
+  with backports from later SDL2:
+  - pausing happens in `onStop`/`onStart` on API 24+, and focus loss doesn't pause.
+    Otherwise the engine releases its GL context mid-script and dies with
+    `copyGPUImage has null target`.
+  - `RECEIVER_EXPORTED` receivers and a mutable, explicit PendingIntent for USB.
+  - Back is sent to the engine as Escape (right click) in `dispatchKeyEvent`,
+    unconditionally. SDL's hidden text-edit view stays VISIBLE after init, so
+    don't gate on it. Never let Back reach `super.onBackPressed()`: finishing the
+    activity under a live native thread wedges the app. On touch, a two-finger
+    tap is also a right click, and Umineko's verification screen only closes on
+    a right click.
+  - `onDestroy` waits at most 3 s for the SDL thread, then kills the process.
+    The original unbounded `join()` froze the UI thread (black screen, audio on).
+
+  `ONSActivity` adds a translucent hold-to-skip button (top right) over the SDL
+  surface. Holding it sends Left Ctrl down, and releasing it sends Ctrl up. It
+  also releases Ctrl on pause and on focus loss, so Ctrl can't get stuck.
+
+  `ONSLauncherActivity` gets "All files access" before starting `ONSActivity`.
+  The Java code is compiled from source on every apk build; there is no
+  checked-in `classes.dex` any more.
+- **Packaging**: still no Gradle. `Scripts/apkbuild.tool` runs aapt2 → javac →
+  d8 → `zipalign -P 16` → apksigner. `make apk` / `make apkall [APKFLAGS=--release]`
+  and `Scripts/quickdroid.tool` wrap it.
+- **Storage**: game data and saves live in `/sdcard/ONScripter-RU/`
+  (`FileIO::getLaunchDir` via `$EXTERNAL_STORAGE`). This needs
+  `MANAGE_EXTERNAL_STORAGE`, which is fine for sideloading but would be a Play
+  Store policy problem.
+- **Linking**: `-Wl,-Bsymbolic` is required. Without it, ld.lld rejects ffmpeg's
+  NEON asm relocations in `libmain.so`.
+- **SDL 2.0.9 patches for NDK r27+**: `SDL2-droid-looper-pollonce.patch`
+  (`ALooper_pollAll` removed), and `-Werror=declaration-after-statement` stripped.
+  HarfBuzz builds with `-DHB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR` on droid.
+
+Not done: SDL2 2.0.9 → 2.30.x, Gradle, scoped storage / SAF instead of
+all-files access. None is needed to run.
 
 CI: `.travis.yml` has an "Android build" job invoking `quickdroid.tool`
 (Travis is dead; treat as reference only).
