@@ -186,6 +186,21 @@ make -j8
 make apk
 ```
 
+**Release apk for sharing**:
+
+A development apk is debuggable and signed with the shared debug key. For an apk to give to other people, build a stripped engine and sign a non-debuggable apk with your own key. Keep the same key for later builds, so they install as updates:
+```
+# once: create a signing key, and keep it (and its password) safe
+keytool -genkeypair -keystore ~/.android/release.keystore -storetype PKCS12 \
+  -alias release -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=ONScripter-RU"
+
+./configure --droid-build --droid-arch=arm64 --release-build --strip-binary
+make clean && make -j8
+ONS_KEYSTORE=~/.android/release.keystore ONS_KEYSTORE_PASS=<password> ONS_KEY_ALIAS=release \
+  ./Scripts/apkbuild.tool DerivedData/Droid-aarch64 --release
+```
+The apk is `DerivedData/Droid-aarch64/Droid-package/onscripter-ru.apk`. An apk signed with a different key can't be installed over an older one; uninstall the old app first. The game data and saves in `ONScripter-RU/` are kept.
+
 **Multiple architecture compilation guide**:
 
 To compile for multiple architectures (i.e. create a FAT apk file) for deployment you could either use `./Scripts/quickdroid.tool` tool or run the following commands manually:
