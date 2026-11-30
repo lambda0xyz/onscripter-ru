@@ -15,7 +15,14 @@ Verified on an Android 15 (API 35) emulator:
   the title menu, episode select and in-game choice menus, and story text with
   backgrounds all work, as does touch input.
 - Home → background → return: the same process resumes and the GL context is
-  rebound to the new surface.
+  rebound to the new surface. This includes backgrounding during start-up
+  (0.5–3 s after launch), which used to die with `copyGPUImage has null target`.
+- Back acts as a right click (skips the opening movie) and doesn't close the
+  app, also after a background/foreground cycle.
+- Going to the background saves settings, global variables and read flags.
+- `onDestroy` (forced with an overlay toggle, which recreates the activity) and
+  the in-game Exit both save and end with "exited cleanly (0)". Font size and
+  display size changes don't recreate the activity.
 - Audio track is active in AudioFlinger. It isn't audible in the headless emulator.
 - The engine writes to `SaveData/`.
 
@@ -72,27 +79,49 @@ Versions are unchanged; every pin still builds.
 It is still SDL 2.0.9's `org.libsdl.app`, with these fixes backported from later SDL2:
 
 - **Lifecycle**: with `mHasMultiWindow` (API 24+), the native thread pauses in
-  `onStop` and resumes in `onStart`, and focus loss no longer pauses. Before this,
-  the "Viewing full screen" immersive hint (shown on first launch) took focus.
-  SDL then sent `SDL_APP_WILLENTERBACKGROUND` and the engine released its GL
-  context (`WindowController::setActiveState`) in the middle of the `*define`
-  section, so the next GPU call died with `copyGPUImage has null target`. The
-  same happened whenever the notification shade or a system dialog took focus.
-- **Back = Escape** (`SDLActivity.dispatchKeyEvent`): Back arrives as
-  `SDL_SCANCODE_AC_BACK`, which the engine ignores, and Android's default
-  handling finishes `ONSActivity` while the native thread keeps running. SDL
-  2.0.9 can't start again in that process, so the app wouldn't reopen until it
-  was killed. Back is now sent as Escape, the engine's right click (menu,
-  cancel, close info screens). This must not depend on SDL's hidden text-edit
-  view: the engine starts and stops text input at init, and SDL 2.0.9's
-  "hide" leaves that view VISIBLE at 0×0. `onBackPressed()` also sends Escape
-  and never finishes. The manifest sets `enableOnBackInvokedCallback="false"`
-  so Back keeps arriving as a key event after a future targetSdk 36 bump.
-- **Bounded `onDestroy`**: SDL 2.0.9 joined the SDL thread with no timeout. The
-  engine doesn't exit on SDL_QUIT (and is paused at that point), so the UI
-  thread hung: black screen, audio still playing, the app unusable until killed.
-  It now waits 3 s and then kills the process, since SDL 2.0.9 can't restart in
-  the same process anyway.
+  `onStop` and resumes in `onStart`, and focus loss no longer pauses (a straight
+  SDL 2.0.10+ backport). This alone does **not** fix the GL crash below. It
+  only makes pauses rarer.
+- **Backgrounding and the GL context** (engine, `Event.cpp`): SDL 2.0.9 pauses an
+  Android app by blocking the thread that pumps SDL events. In this engine that is
+  the async event queue thread (`EventQueueInstruction`), not the main thread.
+  The main thread handled `SDL_APP_WILLENTERBACKGROUND` by releasing its GL
+  context (`WindowController::setActiveState(false)`; onscrlib's
+  `SDL2-droid-noglctx-handle.patch` disables SDL's own backup/restore). It then
+  carried on running the script, and the next GPU call that needed a target died
+  with `copyGPUImage has null target`. On droid the main thread now saves
+  (`saveAll()`: settings, global variables, read flags) and then waits in
+  `waitForForeground()` until `SDL_APP_DIDENTERFOREGROUND` (rebinds the context)
+  or `SDL_QUIT` arrives.
+- **Back**: raising targetSdk from 16 left no view focused after SDL 2.0.9
+  hides its text-edit view, so Back skipped `SDLSurface.onKey`, reached
+  `onBackPressed()` and finished the activity. The fix is the later-SDL
+  backport, `mSurface.requestFocus()` after hiding the text edit. Back then
+  reaches the engine as `SDL_SCANCODE_AC_BACK`, which the engine maps to Escape
+  (right click: menu, cancel, close info screens). `SDLSurface.onKey` delivers
+  Back on release and drops cancelled presses, as Android's own Back handling
+  does. `onBackPressed()` is SDL's default again. The manifest sets
+  `enableOnBackInvokedCallback="false"` so Back keeps arriving as a key event
+  after a future targetSdk 36 bump.
+- **Quit deadlock**: `onDestroy` sends `SDL_QUIT` and joins the SDL thread. The
+  engine answered `SDL_QUIT` with `endCommand()`, which on mobile first shows a
+  "The game will close now..." message box. On Android that box is created on
+  the UI thread, which is blocked in `join()`: a deadlock (black screen, audio
+  still playing), and the settings and read flags written on exit were lost.
+  `SDL_QUIT` now goes to `systemQuit()`, which on droid quits without the box.
+  `join()` is unbounded again, as in upstream SDL.
+- **Process exit**: `ctrl.quit()` used `std::exit()` from the SDL thread. That
+  also runs the static destructors of Android's own libraries while their
+  threads (hwui, SDL audio) are still running, and the process aborted with
+  `pthread_mutex_lock called on a destroyed mutex` after saving. On droid it now
+  runs `ctrl.deinit()` (what the atexit handler did), flushes stdio and calls
+  `_exit()`.
+- **Back from `adb shell input keyevent`** has `SOURCE_UNKNOWN`, which SDL 2.0.9
+  ignored. Later SDL2's fallback to the device's sources is backported.
+- **Configuration changes**: `ONSActivity` also handles `density`, `fontScale`
+  and `fontWeightAdjustment`. Changing display size, font size or bold text
+  used to recreate the activity, and SDL 2.0.9 can't restart in the same
+  process.
 - **`HIDDeviceManager`**: receivers registered with `RECEIVER_EXPORTED` on API 33+
   (targetSdk 34+ throws without it, and this runs in `SDLActivity.onCreate`).
   The USB permission `PendingIntent` is `FLAG_MUTABLE` with an explicit package
@@ -146,7 +175,10 @@ It is still SDL 2.0.9's `org.libsdl.app`, with these fixes backported from later
   passes on the full 12 GB install. That screen only closes on a right click,
   so a plain tap appears to hang; a two-finger tap or Back continues (Back
   verified: same process, straight to the title menu). Saves are written to
-  `SaveData/`. Still open: the verification screen keeps showing "Verifying
+  `SaveData/`. The lifecycle fixes are verified there too: backgrounding during
+  start-up (0.7–4 s), Back as right click (closes Config), saving on going to
+  the background (the files are written about 0.6 s before a swipe from Recents
+  kills the process), and the in-game Exit ends without a crash. Still open: the verification screen keeps showing "Verifying
   files…" after the check has finished, until the next touch (the redraw seems
   to wait for an input event).
 - **Input devices opened as joysticks**: SDL opens the accelerometer and
@@ -158,7 +190,4 @@ It is still SDL 2.0.9's `org.libsdl.app`, with these fixes backported from later
   Play Store distribution. The engine's file layer (`FileIO`) assumes POSIX paths,
   so app-specific external storage (`Android/data/<pkg>/files`) is the cheaper
   alternative to SAF.
-- **Background race**: if the app is backgrounded *during* the `*define` section
-  (within the first ~2 s), the engine can still hit GPU calls without a context.
-  Focus loss no longer triggers this, but a real `onStop` at that moment still could.
 - **Gradle**: not needed. The hand-rolled pipeline uses only SDK build-tools.

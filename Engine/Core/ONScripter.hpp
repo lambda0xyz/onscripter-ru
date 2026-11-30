@@ -175,6 +175,10 @@ public:
 	bool takeEventsOut(uint32_t type);
 	bool updateEventQueue();
 	void fetchEventsToQueue();
+#ifdef DROID
+	void waitForForeground();
+#endif
+	void systemQuit();
 
 	void runEventLoop();
 

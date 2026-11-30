@@ -1165,7 +1165,7 @@ int ONScripter::resetCommand() {
 	//but that was the same in the original implementation.
 	updateEventQueue();
 	if (takeEventsOut(SDL_QUIT))
-		endCommand();
+		systemQuit();
 	localEventQueue.clear();
 
 	int effect             = window_effect.effect;
@@ -2658,6 +2658,18 @@ int ONScripter::endCommand() {
 	return RET_CONTINUE; // dummy
 }
 
+// SDL_QUIT: the system asks us to quit
+void ONScripter::systemQuit() {
+#ifdef DROID
+	// Sent from SDLActivity.onDestroy, whose UI thread then waits for this thread to exit.
+	// A message box needs that UI thread, so endCommand would deadlock here.
+	sendToLog(LogLevel::Info, "Quitting...\n");
+	requestQuit(ExitType::Normal);
+#else
+	endCommand();
+#endif
+}
+
 int ONScripter::effectskipCommand() {
 	effectskip_flag = script_h.readInt();
 
@@ -2913,7 +2925,7 @@ int ONScripter::defineresetCommand() {
 	//clear out the event queue
 	updateEventQueue();
 	if (takeEventsOut(SDL_QUIT))
-		endCommand();
+		systemQuit();
 	localEventQueue.clear();
 
 	if (ons.initialised())

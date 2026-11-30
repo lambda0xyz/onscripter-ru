@@ -55,7 +55,7 @@
                   android:label="ONScripter-RU"
                   android:exported="false"
                   android:launchMode="singleTask"
-                  android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+                  android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|density|fontScale|fontWeightAdjustment|keyboard|keyboardHidden|navigation"
                   android:screenOrientation="sensorLandscape" />
     </application>
 

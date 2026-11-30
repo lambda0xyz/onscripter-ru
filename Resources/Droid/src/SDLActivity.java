@@ -471,19 +471,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         // Now wait for the SDL thread to quit
         if (SDLActivity.mSDLThread != null) {
             try {
-                // ONScripter-RU: bounded wait. The engine does not exit on SDL_QUIT (and is
-                // paused here), so an unbounded join() froze the UI thread: black screen with
-                // audio still playing. SDL 2.0.9 cannot restart inside this process, so if the
-                // engine is still running, end the process; the next launch starts clean.
-                SDLActivity.mSDLThread.join(3000);
+                SDLActivity.mSDLThread.join();
             } catch(Exception e) {
                 Log.v(TAG, "Problem stopping thread: " + e);
-            }
-            if (SDLActivity.mSDLThread.isAlive()) {
-                Log.w(TAG, "SDL thread did not quit, killing the process");
-                super.onDestroy();
-                android.os.Process.killProcess(android.os.Process.myPid());
-                return;
             }
             SDLActivity.mSDLThread = null;
 
@@ -509,13 +499,8 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             return;
         }
 
-        // ONScripter-RU: never finish the activity on Back (see dispatchKeyEvent). If Back
-        // reaches here by another path, deliver it as Escape too. The engine has its own
-        // exit dialog.
-        if (!mBrokenLibraries) {
-            onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
-            onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
-        }
+        // Default system back button behavior.
+        super.onBackPressed();
     }
 
     // Called by JNI from SDL.
@@ -554,19 +539,6 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             keyCode == KeyEvent.KEYCODE_ZOOM_OUT /* API 11 */
             ) {
             return false;
-        }
-        // ONScripter-RU: Back (button or gesture) acts as Escape, which the engine treats as a
-        // right click (open the menu, cancel, leave info screens). Letting Android handle it would
-        // finish the activity while the native thread keeps running, and SDL 2.0.9 cannot start
-        // again inside that process. Not gated on mTextEdit: the engine starts and stops text
-        // input at init, and SDL 2.0.9 leaves the hidden edit view VISIBLE (0x0) afterwards.
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
-            } else if (event.getAction() == KeyEvent.ACTION_UP) {
-                onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
-            }
-            return true;
         }
         return super.dispatchKeyEvent(event);
     }
@@ -707,8 +679,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
                     InputMethodManager imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
                     imm.hideSoftInputFromWindow(mTextEdit.getWindowToken(), 0);
-                    
+
                     mScreenKeyboardShown = false;
+
+                    // Backported from later SDL2: give focus back to the surface. Otherwise no view
+                    // has focus, key events (Back among them) skip SDLSurface.onKey and Back
+                    // finishes the activity.
+                    mSurface.requestFocus();
                 }
                 break;
             case COMMAND_SET_KEEP_SCREEN_ON:
@@ -1788,6 +1765,16 @@ class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
     // Key events
     @Override
     public boolean onKey(View  v, int keyCode, KeyEvent event) {
+        // Backported from later SDL2: events injected without a source (SOURCE_UNKNOWN) take the
+        // sources of their device, so they are not ignored below.
+        int source = event.getSource();
+        if (source == InputDevice.SOURCE_UNKNOWN) {
+            InputDevice device = InputDevice.getDevice(event.getDeviceId());
+            if (device != null) {
+                source = device.getSources();
+            }
+        }
+
         // Dispatch the different events depending on where they come from
         // Some SOURCE_JOYSTICK, SOURCE_DPAD or SOURCE_GAMEPAD are also SOURCE_KEYBOARD
         // So, we try to process them as JOYSTICK/DPAD/GAMEPAD events first, if that fails we try them as KEYBOARD
@@ -1808,7 +1795,16 @@ class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
             }
         }
 
-        if ((event.getSource() & InputDevice.SOURCE_KEYBOARD) != 0) {
+        if ((source & InputDevice.SOURCE_KEYBOARD) != 0) {
+            // ONScripter-RU: like Android's own Back handling, act on release, and not at all
+            // when the press was cancelled (e.g. an abandoned back gesture).
+            if (keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                    SDLActivity.onNativeKeyDown(keyCode);
+                    SDLActivity.onNativeKeyUp(keyCode);
+                }
+                return true;
+            }
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 //Log.v("SDL", "key down: " + keyCode);
                 if (SDLActivity.isTextInputEvent(event)) {
@@ -1824,7 +1820,7 @@ class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
             }
         }
 
-        if ((event.getSource() & InputDevice.SOURCE_MOUSE) != 0) {
+        if ((source & InputDevice.SOURCE_MOUSE) != 0) {
             // on some devices key events are sent for mouse BUTTON_BACK/FORWARD presses
             // they are ignored here because sending them as mouse input to SDL is messy
             if ((keyCode == KeyEvent.KEYCODE_BACK) || (keyCode == KeyEvent.KEYCODE_FORWARD)) {

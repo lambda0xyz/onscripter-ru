@@ -17,6 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
+#ifdef DROID
+#include <unistd.h>
+#endif
 
 class BaseController;
 class ControllerCollection {
@@ -37,7 +40,16 @@ public:
 			va_end(args);
 			std::fprintf(stderr, "\n");
 		}
+#ifdef DROID
+		// exit() would also run the static destructors of Android's libraries while their own threads
+		// (hwui, audio) are still running, which aborts on a destroyed mutex. Do what our atexit handler
+		// does, then end the process without the rest.
+		deinit();
+		std::fflush(nullptr);
+		_exit(c);
+#else
 		std::exit(c);
+#endif
 	}
 };
 

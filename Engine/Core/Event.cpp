@@ -187,6 +187,35 @@ bool ONScripter::updateEventQueue() {
 	return true;
 }
 
+#ifdef DROID
+// SDL pauses an Android app by blocking the thread that pumps events, which here is the async event queue
+// thread, not this one. Without waiting here, the script would go on issuing GPU calls after the GL context
+// was released, and die once one of them needs a target (copyGPUImage has null target).
+// The events that end the wait are handled right here: runEventLoop may return to the script before it
+// reaches them in the queue.
+void ONScripter::waitForForeground() {
+	while (true) {
+		updateEventQueue();
+		if (takeEventsOut(SDL_QUIT)) {
+			// The activity is being destroyed. Returns only if quitting is deferred (preventExit).
+			systemQuit();
+			return;
+		}
+		if (takeEventsOut(SDL_APP_DIDENTERFOREGROUND)) {
+			// The notifications in between are stale now
+			takeEventsOut(SDL_APP_DIDENTERBACKGROUND);
+			takeEventsOut(SDL_APP_WILLENTERFOREGROUND);
+			window.setActiveState(true);
+			allow_rendering = true;
+			before_dirty_rect_scene.fill(window.canvas_width, window.canvas_height);
+			sendToLog(LogLevel::Info, "Left background\n");
+			return;
+		}
+		SDL_Delay(20);
+	}
+}
+#endif
+
 void ONScripter::fetchEventsToQueue() {
 	uint32_t lastTimeStamp{0};
 
@@ -1244,6 +1273,11 @@ void ONScripter::translateKeyDownEvent(SDL_Event &event, EventProcessingState &s
 		if (event.key.keysym.scancode == SDL_SCANCODE_UNKNOWN)
 			return;
 	}
+#ifdef DROID
+	// Back (button or gesture) acts as Escape, i.e. right click: menu, cancel, leave info screens
+	if (event.key.keysym.scancode == SDL_SCANCODE_AC_BACK)
+		event.key.keysym.scancode = SDL_SCANCODE_ESCAPE;
+#endif
 
 	ret                  = keyDownEvent(event.key, state);
 	bool new_ctrl_toggle = ctrl_toggle ^ (state.keyState.ctrl != 0);
@@ -1274,6 +1308,10 @@ void ONScripter::translateKeyUpEvent(SDL_Event &event, EventProcessingState &sta
 		if (event.key.keysym.scancode == SDL_SCANCODE_UNKNOWN)
 			return;
 	}
+#ifdef DROID
+	if (event.key.keysym.scancode == SDL_SCANCODE_AC_BACK)
+		event.key.keysym.scancode = SDL_SCANCODE_ESCAPE;
+#endif
 
 	keyUpEvent(event.key, state);
 	ret = keyPressEvent(event.key, state);
@@ -1595,6 +1633,11 @@ void ONScripter::runEventLoop() {
 						window.setActiveState(false);
 						allow_rendering = false;
 						sendToLog(LogLevel::Info, "Entering background\n");
+#ifdef DROID
+						// Android may kill a stopped app without any further notice.
+						saveAll();
+						waitForForeground();
+#endif
 						break;
 					case SDL_APP_DIDENTERBACKGROUND:
 						sendToLog(LogLevel::Info, "Entered background\n");
@@ -1656,7 +1699,7 @@ void ONScripter::runEventLoop() {
 
 						break;
 					case SDL_QUIT:
-						endCommand();
+						systemQuit();
 						break;
 					default:
 						break;

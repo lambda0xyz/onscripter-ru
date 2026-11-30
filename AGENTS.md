@@ -82,17 +82,32 @@ Load-bearing facts:
 - **Java/SDL layer**: `Resources/Droid/src/` is SDL **2.0.9**'s `org.libsdl.app`
   with backports from later SDL2:
   - pausing happens in `onStop`/`onStart` on API 24+, and focus loss doesn't pause.
-    Otherwise the engine releases its GL context mid-script and dies with
-    `copyGPUImage has null target`.
+    This only makes pauses rarer. It is not what keeps the GL context safe (see
+    the engine bullet below).
   - `RECEIVER_EXPORTED` receivers and a mutable, explicit PendingIntent for USB.
-  - Back is sent to the engine as Escape (right click) in `dispatchKeyEvent`,
-    unconditionally. SDL's hidden text-edit view stays VISIBLE after init, so
-    don't gate on it. Never let Back reach `super.onBackPressed()`: finishing the
-    activity under a live native thread wedges the app. On touch, a two-finger
-    tap is also a right click, and Umineko's verification screen only closes on
-    a right click.
-  - `onDestroy` waits at most 3 s for the SDL thread, then kills the process.
-    The original unbounded `join()` froze the UI thread (black screen, audio on).
+  - after hiding the text-edit view, focus goes back to `SDLSurface`
+    (`mSurface.requestFocus()`), and key events with `SOURCE_UNKNOWN` take their
+    device's sources. Without the first, the targetSdk bump left no view focused
+    and Back finished the activity. Back reaches the engine as
+    `SDL_SCANCODE_AC_BACK`, on release only, and cancelled presses are dropped.
+    `onBackPressed()` is SDL's default. On touch, a two-finger tap is also a right
+    click, and Umineko's verification screen only closes on a right click.
+  - `onDestroy` joins the SDL thread with no timeout, as upstream does.
+
+  Engine side (all `#ifdef DROID`):
+  - SDL pauses by blocking the thread that pumps events, and here that is the
+    async event-queue thread, not the main thread. So on
+    `SDL_APP_WILLENTERBACKGROUND` the main thread calls `saveAll()` and parks in
+    `waitForForeground()` until foreground (context rebound) or `SDL_QUIT`.
+    Before this, it kept running the script without a GL context and died with
+    `copyGPUImage has null target`.
+  - `SDL_QUIT` goes to `systemQuit()`, which skips `endCommand`'s "The game will
+    close now..." box. That box needs the UI thread, which is blocked in
+    `onDestroy`'s `join()`, so showing it deadlocked.
+  - `AC_BACK` is mapped to Escape (right click) in the key translation.
+  - `ctrl.quit()` runs `ctrl.deinit()` and `_exit()`s instead of `exit()`.
+    `exit()` ran Android's library destructors under live hwui/audio threads and
+    aborted ("pthread_mutex_lock called on a destroyed mutex").
 
   `ONSActivity` adds a translucent hold-to-skip button (top right) over the SDL
   surface. Holding it sends Left Ctrl down, and releasing it sends Ctrl up. It
